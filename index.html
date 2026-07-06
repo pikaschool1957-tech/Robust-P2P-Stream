@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Robust P2P Stream</title>
+    <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+    <style>
+        body { font-family: system-ui, -apple-system, sans-serif; background: #121214; color: #e1e1e6; text-align: center; padding: 20px; margin: 0; }
+        .container { max-width: 600px; margin: 40px auto; background: #1c1c21; padding: 30px; border-radius: 12px; box-shadow: 0 8px 24px rgba(0,0,0,0.5); }
+        h2 { margin-top: 0; color: #fff; }
+        video { background: #000; width: 100%; border-radius: 8px; margin-top: 15px; border: 1px solid #29292e; }
+        .status-badge { display: inline-block; padding: 8px 16px; border-radius: 20px; background: #29292e; font-weight: 600; margin-bottom: 15px; font-size: 0.9em; transition: all 0.3s ease; }
+        .mode-indicator { font-size: 0.85em; color: #9b9bb2; letter-spacing: 0.5px; text-transform: uppercase; margin-bottom: 10px; }
+        .controls { margin-top: 12px; }
+        button { background: #00bcd4; color: #061218; border: none; padding: 8px 14px; border-radius: 8px; font-weight: 700; cursor: pointer; margin: 0 6px; }
+        button.ghost { background: transparent; color: #9b9bb2; border: 1px solid #2b2b30; }
+    </style>
+</head>
+<body>
+
+    <div class="container">
+        <div class="mode-indicator" id="mode-text">Detecting mode...</div>
+        <div class="status-badge" id="status">Initializing system...</div>
+
+        <div class="controls">
+            <button id="start-stream-btn">Start Streaming</button>
+            <button id="stop-stream-btn" class="ghost" style="display:none;">Stop Streaming</button>
+        </div>
+        
+        <div>
+            <video id="video-element" autoplay playsinline controls muted></video>
+        </div>
+    </div>
+
+    <script>
+        const statusEl = document.getElementById('status');
+        const modeTextEl = document.getElementById('mode-text');
+        const videoElement = document.getElementById('video-element');
+        const startBtn = document.getElementById('start-stream-btn');
+        const stopBtn = document.getElementById('stop-stream-btn');
+
+        const FIXED_TARGET_ID = "app-stream-node-XXXX-YYYY-ZZZZ";
+        const urlParams = new URLSearchParams(window.location.search);
+        // Keep backward compatibility with ?streamer=true
+        let isStreamer = urlParams.get('streamer') === 'true';
+
+        // Shared ICE configuration
+        const peerConfig = {
+            debug: 1,
+            config: {
+                iceServers: [
+                    { urls: 'stun:stun.l.google.com:19302' },
+                    { urls: 'stun:stun1.l.google.com:19302' }
+                ]
+            }
+        };
+
+        let streamerPeer = null;
+        let viewerPeer = null;
+        let localStream = null;
+        let activeCalls = [];
+
+        function updateStatus(text, color = "#e1e1e6") {
+            statusEl.innerText = text;
+            statusEl.style.color = color;
+        }
+
+        // STREAMER FUNCTIONS
+        async function startStreamer() {
+            if (streamerPeer) {
+                updateStatus("Already streaming", "#00ffcc");
+                return;
+            }
+            modeTextEl.innerText = "Mode: Stream Sender";
+            updateUIForStreamer(true);
+
+            streamerPeer = new Peer(FIXED_TARGET_ID, peerConfig);
+            activeCalls = [];
+
+            streamerPeer.on('open', async () => {
+                updateStatus("Awaiting connections...", "#00ffcc");
+
+                try {
+                    updateStatus("Requesting camera permissions...");
+                    localStream = await navigator.mediaDevices.getUserMedia({
+                        video: { width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30 } },
+                        audio: true
+                    });
+
+                    updateStatus("Ready & Broadcasting", "#00ffcc");
+                    videoElement.srcObject = localStream;
+                    videoElement.muted = true;
+
+                    streamerPeer.on('call', (call) => {
+                        updateStatus("Viewer joined!", "#00ffcc");
+                        call.answer(localStream);
+                        activeCalls.push(call);
+
+                        call.on('close', () => {
+                            activeCalls = activeCalls.filter(c => c !== call);
+                            if (activeCalls.length === 0) updateStatus("Ready & Broadcasting", "#00ffcc");
+                        });
+                    });
+
+                } catch (err) {
+                    console.error(err);
+                    updateStatus("Hardware Error: Check permissions.", "#ff5555");
+                }
+            });
+
+            streamerPeer.on('error', (err) => {
+                if (err && err.type === 'id-taken') updateStatus("Error: Stream ID busy.", "#ff5555");
+                else updateStatus(`Peer Error: ${err && err.type ? err.type : err}`, "#ff5555");
+            });
+        }
+
+        function stopStreamer() {
+            if (!streamerPeer) return;
+            // close active calls
+            activeCalls.forEach(c => {
+                try { c.close && c.close(); } catch(e){/*ignore*/ }
+            });
+            activeCalls = [];
+            // stop local stream tracks
+            if (localStream) {
+                localStream.getTracks().forEach(t => {
+                    try { t.stop(); } catch(e){/*ignore*/ }
+                });
+                localStream = null;
+            }
+            try { streamerPeer.destroy(); } catch(e){/*ignore*/}
+            streamerPeer = null;
+            updateStatus("Stopped streaming", "#ffaa00");
+            updateUIForStreamer(false);
+            modeTextEl.innerText = "Mode: Viewer Terminal";
+            // start viewer automatically (optional) — here we do not auto-start viewer
+        }
+
+        // VIEWER FUNCTIONS
+        function connectToStream() {
+            updateStatus("Connecting to Peer network...");
+            viewerPeer = new Peer(peerConfig);
+
+            viewerPeer.on('open', () => {
+                updateStatus("Searching for host...");
+
+                // minimal 1x1 dummy canvas track for handshake
+                const canvas = Object.assign(document.createElement('canvas'), { width: 1, height: 1 });
+                const ctx = canvas.getContext('2d');
+                ctx.fillRect(0, 0, 1, 1);
+                const dummyStream = canvas.captureStream(1);
+
+                const call = viewerPeer.call(FIXED_TARGET_ID, dummyStream);
+
+                if (!call) {
+                    updateStatus("Target unreachable. Retrying...", "#ffaa00");
+                    viewerPeer.destroy();
+                    setTimeout(connectToStream, 5000);
+                    return;
+                }
+
+                call.on('stream', (incomingStream) => {
+                    updateStatus("Connected & Receiving Feed", "#00ffcc");
+                    videoElement.srcObject = incomingStream;
+                    videoElement.muted = false;
+
+                    videoElement.play().catch(() => {
+                        updateStatus("Tap video to enable sound.", "#ffaa00");
+                    });
+                });
+
+                call.on('close', () => {
+                    updateStatus("Host disconnected. Reconnecting...", "#ffaa00");
+                    try { viewerPeer.destroy(); } catch(e){/*ignore*/}
+                    setTimeout(connectToStream, 3000);
+                });
+
+                call.on('error', (err) => {
+                    console.error(err);
+                    updateStatus("Call error. Retrying...", "#ffaa00");
+                    try { viewerPeer.destroy(); } catch(e){/*ignore*/}
+                    setTimeout(connectToStream, 3000);
+                });
+            });
+
+            viewerPeer.on('error', (err) => {
+                console.error(err);
+                updateStatus("Host offline. Retrying link...", "#ffaa00");
+                try { viewerPeer.destroy(); } catch(e){/*ignore*/}
+                setTimeout(connectToStream, 5000);
+            });
+        }
+
+        function stopViewer() {
+            try {
+                if (viewerPeer) viewerPeer.destroy();
+            } catch(e){/*ignore*/}
+            viewerPeer = null;
+            videoElement.srcObject = null;
+            updateStatus("Viewer stopped", "#9b9bb2");
+        }
+
+        // UI helpers
+        function updateUIForStreamer(streaming) {
+            if (streaming) {
+                startBtn.style.display = 'none';
+                stopBtn.style.display = 'inline-block';
+            } else {
+                startBtn.style.display = 'inline-block';
+                stopBtn.style.display = 'none';
+            }
+        }
+
+        // Event handlers for buttons
+        startBtn.addEventListener('click', () => {
+            isStreamer = true;
+            startStreamer();
+        });
+
+        stopBtn.addEventListener('click', () => {
+            isStreamer = false;
+            stopStreamer();
+        });
+
+        // Initialize page
+        (function init() {
+            if (isStreamer) {
+                // If URL param requested streamer, auto-start
+                startStreamer();
+            } else {
+                modeTextEl.innerText = "Mode: Viewer Terminal";
+                connectToStream();
+            }
+            updateUIForStreamer(!!isStreamer);
+        })();
+    </script>
+</body>
+</html>
